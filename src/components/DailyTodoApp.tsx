@@ -1692,12 +1692,32 @@ export default function DailyTodoApp({
           const children = getCountableDirectChildren(blockTasks, idx);
           const isParent = children.length > 0;
           const parentDone = isParent && children.every((c) => c.status === 'done');
+
+          const baseLevel = task.indentLevel;
+          const descendants: TimelineSelectableGroup['items'][number]['descendants'] = [];
+          for (let j = idx + 1; j < blockTasks.length; j++) {
+            const candidate = blockTasks[j];
+            if (candidate.indentLevel <= baseLevel) break;
+            if (candidate.text.trim() === '') continue;
+            const subChildren = getCountableDirectChildren(blockTasks, j);
+            const subIsParent = subChildren.length > 0;
+            const subParentDone = subIsParent && subChildren.every((c) => c.status === 'done');
+            descendants.push({
+              task: candidate,
+              relativeIndent: candidate.indentLevel - baseLevel,
+              isParent: subIsParent,
+              parentDone: subParentDone,
+              childCount: subChildren.length,
+            });
+          }
+
           return {
             task,
             groupLabel: label,
             isParent,
             parentDone,
             childCount: children.length,
+            descendants,
           };
         })
         .filter((item): item is NonNullable<typeof item> => item !== null);

@@ -399,14 +399,17 @@ export default function TimePicker({
         createPortal(
           coords.mobile ? (
             <div
-              className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm p-4"
-              onClick={() => setOpen(false)}
+              className="fixed inset-0 z-[60] flex items-center justify-center bg-black/30 backdrop-blur-sm p-4"
+              onClick={(e) => {
+                e.stopPropagation();
+                setOpen(false);
+              }}
               onPointerDown={(e) => e.stopPropagation()}
             >
               {modalContent}
             </div>
           ) : (
-            <div className="fixed inset-0 z-50 pointer-events-none">
+            <div className="fixed inset-0 z-[60] pointer-events-none">
               <div className="pointer-events-auto">{modalContent}</div>
             </div>
           ),
