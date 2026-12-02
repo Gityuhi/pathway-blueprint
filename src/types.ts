@@ -101,15 +101,27 @@ export interface RoutineTask {
   enabled?: boolean;
 }
 
+export interface TimelineItem {
+  id: string;
+  /** 開始時刻 (HH:MM) */
+  start: string;
+  /** 終了時刻 (HH:MM) */
+  end: string;
+  /** 紐づくその日の DailyTask ID（未選択時は null） */
+  taskId: string | null;
+}
+
 /**
  * 1日分のスナップショット。
- * その日に割り当てた目標・作成した todo・status を保持する。
+ * その日に割り当てた目標・作成した todo・status・タイムラインを保持する。
  */
 export interface DailyLog {
   date: string; // YYYY-MM-DD
   tasks: DailyTask[];
   /** その日の目標タブ（ロードマップノード ID）。ルーティン以外 */
   activeGoalIds?: string[];
+  /** 時間ごとの実行計画 */
+  timeline?: TimelineItem[];
   /** カレンダーログの振り返り（Markdown） */
   reflection?: string;
 }

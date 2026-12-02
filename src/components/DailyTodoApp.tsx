@@ -14,10 +14,13 @@ import {
   X,
   ChevronDown,
   ChevronRight,
+  Clock,
+  ListTodo,
 } from 'lucide-react';
 import clsx from 'clsx';
 import MobileDrawer from './MobileDrawer';
 import MobileMenuButton from './MobileMenuButton';
+import DailyTimelineView, { type TimelineSelectableGroup } from './DailyTimelineView';
 import {
   DndContext,
   closestCenter,
@@ -56,6 +59,7 @@ import type {
   DailyTaskStatus,
   RoutineTask,
   RoutineFrequency,
+  TimelineItem,
 } from '../types';
 
 const ROUTINE_TAB = 'routine' as const;
@@ -1076,6 +1080,7 @@ export default function DailyTodoApp({
   assignedRoadmapId,
 }: DailyTodoAppProps) {
   const [view, setView] = useState<'journal' | 'routine'>('journal');
+  const [journalTab, setJournalTab] = useState<'tasks' | 'timeline'>('tasks');
   const [logs, setLogs] = useState<DailyLog[]>([]);
   const [selectedDate, setSelectedDate] = useState<string>(getLocalDate());
   const [routineTasks, setRoutineTasks] = useState<RoutineTask[]>([]);
@@ -1086,6 +1091,7 @@ export default function DailyTodoApp({
 
   const [allTasks, setAllTasks] = useState<DailyTask[]>([]);
   const [activeGoalIds, setActiveGoalIds] = useState<string[]>([]);
+  const [timeline, setTimeline] = useState<TimelineItem[]>([]);
   const [collapsedBlocks, setCollapsedBlocks] = useState<Set<string>>(
     () => new Set(loadTodoCollapsedBlockIds())
   );
@@ -1094,6 +1100,7 @@ export default function DailyTodoApp({
   const [journalDrawerOpen, setJournalDrawerOpen] = useState(false);
   const isMobile = useIsMobile();
   const logsRef = useRef<DailyLog[]>([]);
+  const timelineRef = useRef<TimelineItem[]>([]);
   const textSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingTextSaveRef = useRef<{
     date: string;
@@ -1173,21 +1180,30 @@ export default function DailyTodoApp({
   }, []);
 
   const persistLog = useCallback(
-    async (date: string, tasks: DailyTask[], goalIds: string[]) => {
+    async (
+      date: string,
+      tasks: DailyTask[],
+      goalIds: string[],
+      nextTimeline?: TimelineItem[]
+    ) => {
       const allLogs = logsRef.current;
       const existing = allLogs.find((l) => l.date === date);
       const otherLogs = allLogs.filter((l) => l.date !== date);
+      const resolvedTimeline = nextTimeline ?? timelineRef.current;
       const nextLog: DailyLog = {
         date,
         tasks,
         activeGoalIds: goalIds,
+        timeline: resolvedTimeline,
         ...(existing?.reflection !== undefined ? { reflection: existing.reflection } : {}),
       };
       const updatedLogs = [...otherLogs, nextLog].sort((a, b) => b.date.localeCompare(a.date));
       logsRef.current = updatedLogs;
+      timelineRef.current = resolvedTimeline;
       setLogs(updatedLogs);
       setAllTasks(tasks);
       setActiveGoalIds(goalIds);
+      setTimeline(resolvedTimeline);
       await upsertDailyLog(nextLog);
     },
     []
@@ -1202,7 +1218,9 @@ export default function DailyTodoApp({
     if (!pending) return;
     pendingTextSaveRef.current = null;
     try {
-      await persistLog(pending.date, pending.tasks, pending.goalIds);
+      const existingTimeline =
+        logsRef.current.find((l) => l.date === pending.date)?.timeline ?? timelineRef.current;
+      await persistLog(pending.date, pending.tasks, pending.goalIds, existingTimeline);
     } catch (e) {
       console.error('Failed to flush text save', e);
     }
@@ -1226,11 +1244,13 @@ export default function DailyTodoApp({
       const pending = pendingTextSaveRef.current;
       if (pending) {
         pendingTextSaveRef.current = null;
+        const existing = logsRef.current.find((l) => l.date === pending.date);
         void upsertDailyLog({
           date: pending.date,
           tasks: pending.tasks,
           activeGoalIds: pending.goalIds,
-          reflection: logsRef.current.find((l) => l.date === pending.date)?.reflection,
+          timeline: existing?.timeline ?? [],
+          reflection: existing?.reflection,
         });
       }
       if (routineSaveTimerRef.current) clearTimeout(routineSaveTimerRef.current);
@@ -1255,6 +1275,7 @@ export default function DailyTodoApp({
 
         if (log) {
           const goalIds = (log.activeGoalIds ?? []).filter((id) => !FIXED_BLOCK_IDS.has(id));
+          const loadedTimeline = log.timeline ?? [];
           let tasks = log.tasks;
           let changed = false;
 
@@ -1274,11 +1295,13 @@ export default function DailyTodoApp({
           }
 
           if (changed) {
-            await persistLog(selectedDate, tasks, goalIds);
+            await persistLog(selectedDate, tasks, goalIds, loadedTimeline);
             if (cancelled) return;
           } else {
+            timelineRef.current = loadedTimeline;
             setAllTasks(tasks);
             setActiveGoalIds(goalIds);
+            setTimeline(loadedTimeline);
           }
         } else if (selectedDate === getLocalDate()) {
           const routines = await loadRoutineTasks();
@@ -1307,11 +1330,13 @@ export default function DailyTodoApp({
             emptyTask(SPOT_TAB),
           ];
 
-          await persistLog(selectedDate, initialTasks, carriedGoals);
+          await persistLog(selectedDate, initialTasks, carriedGoals, []);
           if (cancelled) return;
         } else {
+          timelineRef.current = [];
           setAllTasks([emptyTask(null), emptyTask(SPOT_TAB)]);
           setActiveGoalIds([]);
+          setTimeline([]);
         }
 
         setSelectedTaskIds(new Set());
@@ -1524,6 +1549,7 @@ export default function DailyTodoApp({
       date: selectedDate,
       tasks: nextAll,
       activeGoalIds: activeGoalIds,
+      timeline: existing?.timeline ?? timelineRef.current,
       ...(existing?.reflection !== undefined ? { reflection: existing.reflection } : {}),
     };
     const otherLogs = logsRef.current.filter((l) => l.date !== selectedDate);
@@ -1588,10 +1614,16 @@ export default function DailyTodoApp({
 
   const handleRemoveGoalBlock = (goalId: string) => {
     const nextGoals = activeGoalIds.filter((id) => id !== goalId);
+    const removedTaskIds = new Set(
+      allTasks.filter((t) => t.goalId === goalId).map((t) => t.id)
+    );
     let nextTasks = allTasks.filter((t) => t.goalId !== goalId);
     if (!nextTasks.some(isRoutineTask)) nextTasks = [...nextTasks, emptyTask(null)];
     if (!nextTasks.some(isSpotTask)) nextTasks = [...nextTasks, emptyTask(SPOT_TAB)];
-    void persistLog(selectedDate, nextTasks, nextGoals);
+    const nextTimeline = timeline.map((item) =>
+      item.taskId && removedTaskIds.has(item.taskId) ? { ...item, taskId: null } : item
+    );
+    void persistLog(selectedDate, nextTasks, nextGoals, nextTimeline);
     setCollapsedBlocks((prev) => {
       if (!prev.has(goalId)) return prev;
       const next = new Set(prev);
@@ -1600,6 +1632,83 @@ export default function DailyTodoApp({
       return next;
     });
   };
+
+  const handleChangeTimeline = useCallback(
+    (nextTimeline: TimelineItem[]) => {
+      pendingTextSaveRef.current = null;
+      if (textSaveTimerRef.current) {
+        clearTimeout(textSaveTimerRef.current);
+        textSaveTimerRef.current = null;
+      }
+      void persistLog(selectedDate, allTasks, activeGoalIds, nextTimeline);
+    },
+    [allTasks, activeGoalIds, selectedDate, persistLog]
+  );
+
+  const handleToggleTaskStatusFromTimeline = useCallback(
+    (taskId: string) => {
+      const target = allTasks.find((t) => t.id === taskId);
+      if (!target) return;
+      const blockId: BlockId = isRoutineTask(target)
+        ? ROUTINE_TAB
+        : isSpotTask(target)
+          ? SPOT_TAB
+          : (target.goalId ?? SPOT_TAB);
+      const blockTasks = getTasksForBlock(allTasks, blockId);
+      const index = blockTasks.findIndex((t) => t.id === taskId);
+      if (index === -1) return;
+      if (getCountableDirectChildren(blockTasks, index).length > 0) return;
+
+      const current = blockTasks[index].status;
+      const next: DailyTaskStatus =
+        current === 'todo' ? 'doing' : current === 'doing' ? 'done' : 'todo';
+      const newVisible = [...blockTasks];
+      newVisible[index] = { ...newVisible[index], status: next };
+      updateBlockAndSave(blockId, syncParentStatuses(newVisible));
+    },
+    [allTasks, updateBlockAndSave]
+  );
+
+  const timelineTaskGroups = useMemo<TimelineSelectableGroup[]>(() => {
+    const groups: TimelineSelectableGroup[] = [];
+    const orderedBlockIds: BlockId[] = [ROUTINE_TAB, ...activeGoalIds];
+
+    // activeGoalIds に含まれない goalId がタスクに残っている場合も取りこぼさない
+    const seenGoalIds = new Set<string>(orderedBlockIds);
+    for (const t of allTasks) {
+      if (t.goalId && !FIXED_BLOCK_IDS.has(t.goalId) && !seenGoalIds.has(t.goalId)) {
+        seenGoalIds.add(t.goalId);
+        orderedBlockIds.push(t.goalId);
+      }
+    }
+    orderedBlockIds.push(SPOT_TAB);
+
+    for (const blockId of orderedBlockIds) {
+      const blockTasks = getTasksForBlock(allTasks, blockId);
+      const label = blockTitle(blockId, goalTitleMap);
+      const items = blockTasks
+        .map((task, idx) => {
+          if (task.text.trim() === '') return null;
+          const children = getCountableDirectChildren(blockTasks, idx);
+          const isParent = children.length > 0;
+          const parentDone = isParent && children.every((c) => c.status === 'done');
+          return {
+            task,
+            groupLabel: label,
+            isParent,
+            parentDone,
+            childCount: children.length,
+          };
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== null);
+
+      if (items.length > 0) {
+        groups.push({ id: blockId, label, items });
+      }
+    }
+
+    return groups;
+  }, [allTasks, activeGoalIds, goalTitleMap]);
 
   const handleGoalBlockDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
@@ -1939,23 +2048,67 @@ export default function DailyTodoApp({
               </div>
             )}
 
-            {/* 目標追加バー + ブロック一覧 */}
-            <div className="px-3 md:px-10 pt-3 md:pt-4 flex items-center gap-2 flex-shrink-0">
-              <div className="flex-1 min-w-0 rounded-xl border border-gray-200 bg-gray-50 px-4 py-2.5 text-sm md:text-base text-gray-400 truncate">
-                ロードマップのノードから目標を追加
-              </div>
+            {/* タブ切り替え（既存: 目標・ToDo / タイムライン） */}
+            <div className="px-3 md:px-10 pt-2 border-b border-gray-100 flex items-center gap-1 flex-shrink-0 bg-white">
               <button
                 type="button"
-                onClick={openGoalPicker}
-                title="目標を追加"
-                className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors font-medium flex-shrink-0"
+                onClick={() => setJournalTab('tasks')}
+                className={clsx(
+                  'inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors',
+                  journalTab === 'tasks'
+                    ? 'border-blue-600 text-blue-600'
+                    : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-200'
+                )}
               >
-                <Plus size={18} />
-                <span className="hidden sm:inline">目標を追加</span>
+                <ListTodo size={16} />
+                目標・ToDo
+              </button>
+              <button
+                type="button"
+                onClick={() => setJournalTab('timeline')}
+                className={clsx(
+                  'inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors',
+                  journalTab === 'timeline'
+                    ? 'border-blue-600 text-blue-600'
+                    : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-200'
+                )}
+              >
+                <Clock size={16} />
+                タイムライン
+                {timeline.length > 0 && (
+                  <span
+                    className={clsx(
+                      'inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full text-[11px] font-semibold tabular-nums leading-none',
+                      journalTab === 'timeline'
+                        ? 'bg-blue-100 text-blue-700'
+                        : 'bg-gray-100 text-gray-600'
+                    )}
+                  >
+                    {timeline.length}
+                  </span>
+                )}
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-4 md:p-10 pt-4 md:pt-6 flex flex-col items-center min-h-0">
+            {journalTab === 'tasks' ? (
+              <>
+                {/* 目標追加バー + ブロック一覧 */}
+                <div className="px-3 md:px-10 pt-3 md:pt-4 flex items-center gap-2 flex-shrink-0">
+                  <div className="flex-1 min-w-0 rounded-xl border border-gray-200 bg-gray-50 px-4 py-2.5 text-sm md:text-base text-gray-400 truncate">
+                    ロードマップのノードから目標を追加
+                  </div>
+                  <button
+                    type="button"
+                    onClick={openGoalPicker}
+                    title="目標を追加"
+                    className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors font-medium flex-shrink-0"
+                  >
+                    <Plus size={18} />
+                    <span className="hidden sm:inline">目標を追加</span>
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-4 md:p-10 pt-4 md:pt-6 flex flex-col items-center min-h-0">
               <div className="max-w-6xl w-full space-y-4 pb-8 md:pb-32">
                 {(() => {
                   const renderBlockBody = (blockId: BlockId) => {
@@ -2202,8 +2355,19 @@ export default function DailyTodoApp({
                     </>
                   );
                 })()}
-              </div>
-            </div>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <DailyTimelineView
+                timeline={timeline}
+                taskGroups={timelineTaskGroups}
+                onChangeTimeline={handleChangeTimeline}
+                onToggleTaskStatus={handleToggleTaskStatusFromTimeline}
+                onSwitchToTasksTab={() => setJournalTab('tasks')}
+                isMobile={isMobile}
+              />
+            )}
           </>
         ) : (
           <div className="flex-1 flex flex-col bg-gray-50 overflow-hidden min-h-0">

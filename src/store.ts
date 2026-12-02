@@ -6,6 +6,7 @@ import type {
   RoutineFrequency,
   DailyTask,
   BacklogTask,
+  TimelineItem,
 } from './types';
 import { isSupabaseConfigured, requireUserId, supabase } from './lib/supabase';
 
@@ -19,6 +20,7 @@ export interface Roadmap {
 
 const STORAGE_KEY = 'pathway-roadmaps';
 const DAILY_STORAGE_KEY = 'pathway-daily-logs';
+const DAILY_TIMELINE_STORAGE_KEY = 'pathway-daily-timelines';
 const ROUTINE_STORAGE_KEY = 'pathway-routine-tasks';
 const ASSIGNED_ROADMAP_KEY = 'pathway-assigned-roadmap-id';
 const BACKLOG_STORAGE_KEY = 'pathway-backlog-tasks';
@@ -27,6 +29,7 @@ const TODO_COLLAPSED_BLOCKS_KEY = 'pathway-todo-collapsed-blocks';
 /** セッション中のメモリキャッシュ（タブ切替の再取得を防ぐ） */
 let dailyLogsCache: DailyLog[] | null = null;
 let dailyLogsInflight: Promise<DailyLog[]> | null = null;
+let supabaseHasTimelineColumn = true;
 let routineTasksCache: RoutineTask[] | null = null;
 let backlogTasksCache: BacklogTask[] | null = null;
 let userSettingsCache: {
@@ -102,11 +105,60 @@ const localSaveRoadmaps = (roadmaps: Roadmap[]) => {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(roadmaps));
 };
 
+const normalizeTimelineItems = (raw: unknown): TimelineItem[] => {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      id: typeof item.id === 'string' && item.id ? item.id : generateId(),
+      start: typeof item.start === 'string' ? item.start : '',
+      end: typeof item.end === 'string' ? item.end : '',
+      taskId: typeof item.taskId === 'string' && item.taskId ? item.taskId : null,
+    }));
+};
+
+const localLoadTimelineMap = (): Record<string, TimelineItem[]> => {
+  const data = localStorage.getItem(DAILY_TIMELINE_STORAGE_KEY);
+  if (!data) return {};
+  try {
+    const parsed = JSON.parse(data) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const result: Record<string, TimelineItem[]> = {};
+    for (const [date, items] of Object.entries(parsed)) {
+      result[date] = normalizeTimelineItems(items);
+    }
+    return result;
+  } catch {
+    return {};
+  }
+};
+
+const localSaveTimelineForLogs = (logs: DailyLog[]) => {
+  const current = localLoadTimelineMap();
+  for (const log of logs) {
+    current[log.date] = normalizeTimelineItems(log.timeline);
+  }
+  localStorage.setItem(DAILY_TIMELINE_STORAGE_KEY, JSON.stringify(current));
+};
+
+const isMissingTimelineColumnError = (error: unknown): boolean => {
+  if (!error || typeof error !== 'object') return false;
+  const e = error as { code?: string; message?: string; details?: string };
+  if (e.code === '42703' || e.code === 'PGRST204') {
+    return (e.message ?? '').includes('timeline') || (e.details ?? '').includes('timeline');
+  }
+  return (e.message ?? '').includes('timeline');
+};
+
 const localLoadDailyLogs = (): DailyLog[] => {
   const data = localStorage.getItem(DAILY_STORAGE_KEY);
   if (!data) return [];
   try {
-    return JSON.parse(data);
+    const parsed = JSON.parse(data) as DailyLog[];
+    return parsed.map((log) => ({
+      ...log,
+      timeline: normalizeTimelineItems(log.timeline),
+    }));
   } catch (e) {
     console.error('Failed to parse daily logs', e);
     return [];
@@ -373,23 +425,52 @@ export const loadDailyLogs = async (): Promise<DailyLog[]> => {
     }
 
     const userId = await requireUserId();
-    const { data, error } = await supabase
-      .from('daily_logs')
-      .select('date, tasks, active_goal_ids, reflection')
-      .eq('user_id', userId)
-      .order('date', { ascending: false });
 
-    if (error) {
-      console.error('Failed to load daily logs', error);
-      throw error;
+    let rows: Record<string, unknown>[] = [];
+    if (supabaseHasTimelineColumn) {
+      const { data, error } = await supabase
+        .from('daily_logs')
+        .select('date, tasks, active_goal_ids, reflection, timeline')
+        .eq('user_id', userId)
+        .order('date', { ascending: false });
+
+      if (error && isMissingTimelineColumnError(error)) {
+        supabaseHasTimelineColumn = false;
+      } else if (error) {
+        console.error('Failed to load daily logs', error);
+        throw error;
+      } else {
+        rows = (data ?? []) as Record<string, unknown>[];
+      }
     }
 
-    const logs = (data ?? []).map((row) => ({
-      date: row.date as string,
-      tasks: (row.tasks as DailyTask[]) ?? [],
-      activeGoalIds: (row.active_goal_ids as string[] | null) ?? undefined,
-      reflection: (row.reflection as string | null) ?? undefined,
-    }));
+    if (!supabaseHasTimelineColumn) {
+      const { data, error } = await supabase
+        .from('daily_logs')
+        .select('date, tasks, active_goal_ids, reflection')
+        .eq('user_id', userId)
+        .order('date', { ascending: false });
+
+      if (error) {
+        console.error('Failed to load daily logs', error);
+        throw error;
+      }
+      rows = (data ?? []) as Record<string, unknown>[];
+    }
+
+    const fallbackTimelines = supabaseHasTimelineColumn ? {} : localLoadTimelineMap();
+    const logs = rows.map((row) => {
+      const date = row.date as string;
+      return {
+        date,
+        tasks: (row.tasks as DailyTask[]) ?? [],
+        activeGoalIds: (row.active_goal_ids as string[] | null) ?? undefined,
+        timeline: supabaseHasTimelineColumn
+          ? normalizeTimelineItems(row.timeline)
+          : fallbackTimelines[date] ?? [],
+        reflection: (row.reflection as string | null) ?? undefined,
+      };
+    });
     setDailyLogsCache(logs);
     return logs;
   })();
@@ -416,6 +497,32 @@ export const saveDailyLogs = async (logs: DailyLog[]): Promise<void> => {
 
   const userId = await requireUserId();
 
+  if (supabaseHasTimelineColumn) {
+    const rows = logs.map((l) => ({
+      user_id: userId,
+      date: l.date,
+      tasks: l.tasks,
+      active_goal_ids: l.activeGoalIds ?? null,
+      timeline: normalizeTimelineItems(l.timeline),
+      reflection: l.reflection ?? null,
+    }));
+
+    const { error: upsertError } = await supabase.from('daily_logs').upsert(rows, {
+      onConflict: 'user_id,date',
+    });
+
+    if (upsertError && isMissingTimelineColumnError(upsertError)) {
+      supabaseHasTimelineColumn = false;
+    } else if (upsertError) {
+      console.error('Failed to save daily logs', upsertError);
+      throw upsertError;
+    } else {
+      setDailyLogsCache(logs);
+      return;
+    }
+  }
+
+  localSaveTimelineForLogs(logs);
   const rows = logs.map((l) => ({
     user_id: userId,
     date: l.date,
@@ -455,6 +562,32 @@ export const upsertDailyLog = async (log: DailyLog): Promise<void> => {
   }
 
   const userId = await requireUserId();
+
+  if (supabaseHasTimelineColumn) {
+    const { error } = await supabase.from('daily_logs').upsert(
+      {
+        user_id: userId,
+        date: log.date,
+        tasks: log.tasks,
+        active_goal_ids: log.activeGoalIds ?? null,
+        timeline: normalizeTimelineItems(log.timeline),
+        reflection: log.reflection ?? null,
+      },
+      { onConflict: 'user_id,date' }
+    );
+
+    if (error && isMissingTimelineColumnError(error)) {
+      supabaseHasTimelineColumn = false;
+    } else if (error) {
+      console.error('Failed to upsert daily log', error);
+      throw error;
+    } else {
+      patchDailyLogCache(log);
+      return;
+    }
+  }
+
+  localSaveTimelineForLogs([log]);
   const { error } = await supabase.from('daily_logs').upsert(
     {
       user_id: userId,

@@ -17,9 +17,14 @@ create table if not exists public.daily_logs (
   date date not null,
   tasks jsonb not null default '[]'::jsonb,
   active_goal_ids jsonb,
+  timeline jsonb not null default '[]'::jsonb,
   reflection text,
   primary key (user_id, date)
 );
+
+-- 既存 DB 向け（初回 create 済みの場合）
+alter table public.daily_logs
+  add column if not exists timeline jsonb not null default '[]'::jsonb;
 
 create table if not exists public.user_settings (
   user_id uuid primary key references auth.users (id) on delete cascade,
