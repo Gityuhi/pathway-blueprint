@@ -32,6 +32,11 @@ import { CSS } from '@dnd-kit/utilities';
 import { generateId } from '../store';
 import type { DailyTask, DailyTaskStatus, TimelineItem } from '../types';
 import TimePicker from './TimePicker';
+import {
+  formatMinutesAsTimelineTime,
+  formatTimelineDisplayLabel,
+  parseTimelineTime,
+} from '../utils/time';
 
 export interface TimelineDescendantTask {
   task: DailyTask;
@@ -80,28 +85,21 @@ interface DisplayTaskRow {
   childCount: number;
 }
 
-function parseMinutes(hhmm: string): number | null {
-  const m = /^(\d{2}):(\d{2})$/.exec(hhmm);
-  if (!m) return null;
-  const h = Number(m[1]);
-  const min = Number(m[2]);
-  if (h < 0 || h > 23 || min < 0 || min > 59) return null;
-  return h * 60 + min;
-}
-
-function formatMinutesAsHHMM(totalMinutes: number): string {
-  const clamped = Math.max(0, Math.min(23 * 60 + 59, totalMinutes));
-  const h = Math.floor(clamped / 60);
-  const m = clamped % 60;
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-}
-
-function formatDuration(start: string, end: string): { label: string; invalid: boolean } | null {
-  const s = parseMinutes(start);
-  const e = parseMinutes(end);
-  if (s === null || e === null) return null;
-  const diff = e - s;
-  if (diff < 0) return { label: '終了が開始より前です', invalid: true };
+function formatDuration(
+  start: string,
+  end: string
+): { label: string; invalid: boolean; nextDayEndCandidate?: string } | null {
+  const s = parseTimelineTime(start);
+  const e = parseTimelineTime(end);
+  if (!s || !e) return null;
+  const diff = e.totalMinutes - s.totalMinutes;
+  if (diff < 0) {
+    const nextDayEndCandidate =
+      !e.isNextDay && !s.isNextDay
+        ? formatMinutesAsTimelineTime(e.totalMinutes + 24 * 60)
+        : undefined;
+    return { label: '終了が開始より前です', invalid: true, nextDayEndCandidate };
+  }
   if (diff === 0) return { label: '0分', invalid: false };
   const h = Math.floor(diff / 60);
   const m = diff % 60;
@@ -429,16 +427,32 @@ function SortableTimelineRow({
             </div>
 
             {duration && (
-              <span
-                className={clsx(
-                  'text-xs font-medium px-2 py-0.5 rounded-full tabular-nums whitespace-nowrap',
-                  duration.invalid
-                    ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                    : 'bg-white border border-gray-200 text-gray-500'
-                )}
+              <div
+                className="flex items-center gap-1.5 flex-wrap"
+                onPointerDown={(e) => e.stopPropagation()}
               >
-                {duration.label}
-              </span>
+                <span
+                  className={clsx(
+                    'text-xs font-medium px-2 py-0.5 rounded-full tabular-nums whitespace-nowrap',
+                    duration.invalid
+                      ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                      : 'bg-white border border-gray-200 text-gray-500'
+                  )}
+                >
+                  {duration.label}
+                </span>
+                {duration.nextDayEndCandidate && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateItem(item.id, { end: duration.nextDayEndCandidate })
+                    }
+                    className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 transition-colors whitespace-nowrap"
+                  >
+                    {formatTimelineDisplayLabel(duration.nextDayEndCandidate)} にする
+                  </button>
+                )}
+              </div>
             )}
           </div>
 
@@ -651,8 +665,12 @@ export default function DailyTimelineView({
       if (!item.taskId) continue;
       const label =
         item.start && item.end
-          ? `${item.start}-${item.end}`
-          : item.start || item.end || '時間未定';
+          ? `${formatTimelineDisplayLabel(item.start)}-${formatTimelineDisplayLabel(item.end)}`
+          : item.start
+            ? formatTimelineDisplayLabel(item.start)
+            : item.end
+              ? formatTimelineDisplayLabel(item.end)
+              : '時間未定';
       pushSlot(item.taskId, { itemId: item.id, label, viaParent: false });
 
       const meta = taskMetaMap.get(item.taskId);
@@ -680,14 +698,14 @@ export default function DailyTimelineView({
     let start = '09:00';
     let end = '10:00';
     if (last) {
-      const lastEndMin = parseMinutes(last.end);
-      const lastStartMin = parseMinutes(last.start);
-      if (lastEndMin !== null) {
+      const lastEnd = parseTimelineTime(last.end);
+      const lastStart = parseTimelineTime(last.start);
+      if (lastEnd) {
         start = last.end;
-        end = formatMinutesAsHHMM(lastEndMin + 60);
-      } else if (lastStartMin !== null) {
-        start = formatMinutesAsHHMM(lastStartMin + 60);
-        end = formatMinutesAsHHMM(lastStartMin + 120);
+        end = formatMinutesAsTimelineTime(lastEnd.totalMinutes + 60);
+      } else if (lastStart) {
+        start = formatMinutesAsTimelineTime(lastStart.totalMinutes + 60);
+        end = formatMinutesAsTimelineTime(lastStart.totalMinutes + 120);
       }
     }
     setModalState({
@@ -746,15 +764,15 @@ export default function DailyTimelineView({
 
   const handleSortByTime = () => {
     const sorted = [...timeline].sort((a, b) => {
-      const aStart = parseMinutes(a.start);
-      const bStart = parseMinutes(b.start);
+      const aStart = parseTimelineTime(a.start)?.totalMinutes ?? null;
+      const bStart = parseTimelineTime(b.start)?.totalMinutes ?? null;
       if (aStart === null && bStart === null) return 0;
       if (aStart === null) return 1;
       if (bStart === null) return -1;
       if (aStart !== bStart) return aStart - bStart;
 
-      const aEnd = parseMinutes(a.end);
-      const bEnd = parseMinutes(b.end);
+      const aEnd = parseTimelineTime(a.end)?.totalMinutes ?? null;
+      const bEnd = parseTimelineTime(b.end)?.totalMinutes ?? null;
       if (aEnd === null && bEnd === null) return 0;
       if (aEnd === null) return 1;
       if (bEnd === null) return -1;
@@ -927,16 +945,33 @@ export default function DailyTimelineView({
                   referenceStart={modalState.start}
                 />
                 {modalDuration && (
-                  <span
-                    className={clsx(
-                      'text-xs font-medium px-2.5 py-1 rounded-full tabular-nums',
-                      modalDuration.invalid
-                        ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                        : 'bg-white border border-gray-200 text-gray-600'
+                  <>
+                    <span
+                      className={clsx(
+                        'text-xs font-medium px-2.5 py-1 rounded-full tabular-nums',
+                        modalDuration.invalid
+                          ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                          : 'bg-white border border-gray-200 text-gray-600'
+                      )}
+                    >
+                      {modalDuration.label}
+                    </span>
+                    {modalDuration.nextDayEndCandidate && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setModalState((prev) =>
+                            prev
+                              ? { ...prev, end: modalDuration.nextDayEndCandidate! }
+                              : prev
+                          )
+                        }
+                        className="text-xs font-semibold px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 transition-colors"
+                      >
+                        {formatTimelineDisplayLabel(modalDuration.nextDayEndCandidate)} にする
+                      </button>
                     )}
-                  >
-                    {modalDuration.label}
-                  </span>
+                  </>
                 )}
               </div>
             </div>

@@ -2,6 +2,11 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { createPortal } from 'react-dom';
 import { Clock, X } from 'lucide-react';
 import clsx from 'clsx';
+import {
+  formatMinutesAsTimelineTime,
+  normalizeTypedTimelineTime,
+  parseTimelineTime,
+} from '../utils/time';
 
 interface TimePickerProps {
   value: string;
@@ -14,48 +19,6 @@ interface TimePickerProps {
 const HOURS = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0'));
 const MINUTES = Array.from({ length: 60 }, (_, i) => String(i).padStart(2, '0'));
 
-function parseTime(hhmm: string): { hour: string; minute: string; totalMinutes: number } | null {
-  const m = /^(\d{2}):(\d{2})$/.exec(hhmm);
-  if (!m) return null;
-  const h = Number(m[1]);
-  const min = Number(m[2]);
-  if (h < 0 || h > 23 || min < 0 || min > 59) return null;
-  return {
-    hour: m[1],
-    minute: m[2],
-    totalMinutes: h * 60 + min,
-  };
-}
-
-function formatTotalMinutes(total: number): string {
-  const clamped = Math.max(0, Math.min(23 * 60 + 59, total));
-  const h = Math.floor(clamped / 60);
-  const m = clamped % 60;
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-}
-
-function normalizeTypedTime(raw: string): string | null {
-  const trimmed = raw.trim();
-  const colonMatch = /^(\d{1,2}):(\d{1,2})$/.exec(trimmed);
-  if (colonMatch) {
-    const h = Number(colonMatch[1]);
-    const m = Number(colonMatch[2]);
-    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
-      return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-    }
-    return null;
-  }
-  const digitsMatch = /^(\d{4})$/.exec(trimmed);
-  if (digitsMatch) {
-    const h = Number(digitsMatch[1].slice(0, 2));
-    const m = Number(digitsMatch[1].slice(2, 4));
-    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
-      return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-    }
-  }
-  return null;
-}
-
 export default function TimePicker({
   value,
   onChange,
@@ -63,7 +26,7 @@ export default function TimePicker({
   referenceStart,
 }: TimePickerProps) {
   const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState(value);
+  const [draft, setDraft] = useState('');
   const [coords, setCoords] = useState<{ top: number; left: number; mobile: boolean }>({
     top: 0,
     left: 0,
@@ -75,10 +38,11 @@ export default function TimePicker({
   const hourListRef = useRef<HTMLDivElement | null>(null);
   const minuteListRef = useRef<HTMLDivElement | null>(null);
 
-  const parsed = parseTime(value);
-  const selectedHour = parsed?.hour ?? '09';
+  const parsed = parseTimelineTime(value);
+  const selectedHour = parsed?.displayHour ?? '09';
   const selectedMinute = parsed?.minute ?? '00';
-  const refStartParsed = referenceStart ? parseTime(referenceStart) : null;
+  const isNextDay = parsed?.isNextDay ?? false;
+  const refStartParsed = referenceStart ? parseTimelineTime(referenceStart) : null;
 
   const computePosition = useCallback(() => {
     const trigger = triggerRef.current;
@@ -90,7 +54,7 @@ export default function TimePicker({
     }
     const rect = trigger.getBoundingClientRect();
     const popWidth = 280;
-    const popHeight = 360;
+    const popHeight = 408;
     const spaceBelow = vh - rect.bottom;
     const openUp = spaceBelow < popHeight && rect.top > popHeight;
     const top = openUp
@@ -102,7 +66,7 @@ export default function TimePicker({
 
   const toggleOpen = () => {
     if (!open) {
-      setDraft(value || `${selectedHour}:${selectedMinute}`);
+      setDraft(`${selectedHour}:${selectedMinute}`);
       setCoords(computePosition());
     }
     setOpen((prev) => !prev);
@@ -157,15 +121,26 @@ export default function TimePicker({
     };
   }, [open, computePosition]);
 
+  const buildStoredValue = (displayH: string, m: string, nextDay: boolean): string => {
+    const hNum = Number(displayH) + (nextDay ? 24 : 0);
+    return `${String(hNum).padStart(2, '0')}:${m}`;
+  };
+
   const applyHour = (h: string) => {
-    const next = `${h}:${selectedMinute}`;
-    setDraft(next);
+    const next = buildStoredValue(h, selectedMinute, isNextDay);
+    setDraft(`${h}:${selectedMinute}`);
     onChange(next);
   };
 
   const applyMinute = (m: string) => {
-    const next = `${selectedHour}:${m}`;
-    setDraft(next);
+    const next = buildStoredValue(selectedHour, m, isNextDay);
+    setDraft(`${selectedHour}:${m}`);
+    onChange(next);
+  };
+
+  const applyNextDay = (nextDay: boolean) => {
+    const next = buildStoredValue(selectedHour, selectedMinute, nextDay);
+    setDraft(`${selectedHour}:${selectedMinute}`);
     onChange(next);
   };
 
@@ -177,12 +152,17 @@ export default function TimePicker({
   };
 
   const commitDraft = () => {
-    const normalized = normalizeTypedTime(draft);
+    const normalized = normalizeTypedTimelineTime(draft, isNextDay);
     if (normalized) {
-      setDraft(normalized);
+      const normalizedParsed = parseTimelineTime(normalized);
+      setDraft(
+        normalizedParsed
+          ? `${normalizedParsed.displayHour}:${normalizedParsed.minute}`
+          : normalized
+      );
       onChange(normalized);
     } else {
-      setDraft(value || `${selectedHour}:${selectedMinute}`);
+      setDraft(`${selectedHour}:${selectedMinute}`);
     }
   };
 
@@ -233,8 +213,42 @@ export default function TimePicker({
         </div>
       </div>
 
+      {/* 当日 / 翌日 切り替え */}
+      <div className="px-4 pt-3 pb-1">
+        <div
+          className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-gray-100"
+          role="group"
+          aria-label="日付選択"
+        >
+          <button
+            type="button"
+            onClick={() => applyNextDay(false)}
+            className={clsx(
+              'py-1 rounded-lg text-xs font-semibold transition-all',
+              !isNextDay
+                ? 'bg-white text-gray-800 shadow-sm'
+                : 'text-gray-500 hover:text-gray-700'
+            )}
+          >
+            当日
+          </button>
+          <button
+            type="button"
+            onClick={() => applyNextDay(true)}
+            className={clsx(
+              'py-1 rounded-lg text-xs font-semibold transition-all',
+              isNextDay
+                ? 'bg-indigo-600 text-white shadow-sm'
+                : 'text-gray-500 hover:text-gray-700'
+            )}
+          >
+            翌日
+          </button>
+        </div>
+      </div>
+
       {/* 直接入力できる時刻表示 */}
-      <div className="px-4 pt-3 pb-2">
+      <div className="px-4 pt-2 pb-2">
         <input
           type="text"
           inputMode="numeric"
@@ -242,7 +256,7 @@ export default function TimePicker({
           onChange={(e) => {
             const val = e.target.value;
             setDraft(val);
-            const normalized = normalizeTypedTime(val);
+            const normalized = normalizeTypedTimelineTime(val, isNextDay);
             if (normalized) onChange(normalized);
           }}
           onBlur={commitDraft}
@@ -326,13 +340,18 @@ export default function TimePicker({
                 { label: '+1h', delta: 60 },
                 { label: '+2h', delta: 120 },
               ].map((preset) => {
-                const target = formatTotalMinutes(refStartParsed.totalMinutes + preset.delta);
+                const target = formatMinutesAsTimelineTime(
+                  refStartParsed.totalMinutes + preset.delta
+                );
+                const targetParsed = parseTimelineTime(target);
                 return (
                   <button
                     key={preset.label}
                     type="button"
                     onClick={() => {
-                      setDraft(target);
+                      if (targetParsed) {
+                        setDraft(`${targetParsed.displayHour}:${targetParsed.minute}`);
+                      }
                       onChange(target);
                     }}
                     className={clsx(
@@ -384,13 +403,18 @@ export default function TimePicker({
         aria-label={label}
         aria-expanded={open}
         className={clsx(
-          'h-9 px-3 rounded-xl border text-sm font-semibold tabular-nums inline-flex items-center gap-2 transition-all',
+          'h-9 px-3 rounded-xl border text-sm font-semibold tabular-nums inline-flex items-center gap-1.5 transition-all',
           open
             ? 'bg-white border-blue-500 ring-2 ring-blue-500/20 text-blue-600'
             : 'bg-gray-50/90 border-gray-200 text-gray-800 hover:bg-white hover:border-gray-300'
         )}
       >
-        <span>{value || '--:--'}</span>
+        {parsed?.isNextDay && (
+          <span className="px-1 py-0.5 rounded bg-indigo-50 text-indigo-600 text-[10px] font-bold leading-none">
+            翌
+          </span>
+        )}
+        <span>{parsed ? `${parsed.displayHour}:${parsed.minute}` : '--:--'}</span>
         <Clock size={14} className={open ? 'text-blue-500' : 'text-gray-400'} />
       </button>
 
